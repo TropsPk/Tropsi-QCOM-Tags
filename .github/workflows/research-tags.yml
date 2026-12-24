@@ -29,6 +29,14 @@ on:
         description: "Extra repos, one per line: name|url"
         required: false
         default: ""
+      from_tag:
+        description: "Gap research: tag we are on"
+        required: true
+        default: "LA.UM.9.12.r1-18500-SMxx50.QSSI14.0"
+      to_tag:
+        description: "Gap research: tag we want to reach"
+        required: true
+        default: "LA.UM.9.12.c25-06200-SMxx50.QSSI13c28.0"
 
 permissions:
   contents: read
@@ -342,4 +350,134 @@ jobs:
         with:
           name: qcom-tag-research
           path: research-out/
+          if-no-files-found: ignore
+
+  between:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      FROM: ${{ inputs.from_tag }}
+      TO: ${{ inputs.to_tag }}
+      CHIP_RE: ${{ inputs.chip_regex }}
+      CLO: https://git.codelinaro.org/clo/la
+      MANIFEST: la/vendor/manifest
+      # name|path under CLO (the same path is the project name in the manifest, without "la/")
+      REPOS: |
+        msm-4.19|kernel/msm-4.19
+        data-kernel|platform/vendor/qcom-opensource/data-kernel
+        audio-kernel|platform/vendor/opensource/audio-kernel
+        camera-kernel|platform/vendor/opensource/camera-kernel
+        video-driver|platform/vendor/opensource/video-driver
+        display-drivers|platform/vendor/opensource/display-drivers
+        qcacld-3.0|platform/vendor/qcom-opensource/wlan/qcacld-3.0
+        qca-wifi-host-cmn|platform/vendor/qcom-opensource/wlan/qca-wifi-host-cmn
+        fw-api|platform/vendor/qcom-opensource/wlan/fw-api
+    steps:
+      - name: Tags between FROM and TO
+        run: |
+          python3 - <<'PY'
+          import os, re, subprocess
+          import xml.etree.ElementTree as ET
+
+          E = os.environ
+          FROM, TO = E["FROM"].strip(), E["TO"].strip()
+          CHIP = re.compile(E["CHIP_RE"])
+          CLO = E["CLO"].rstrip("/")
+          REPOS = [l.strip().split("|") for l in E["REPOS"].splitlines() if l.strip()]
+          GIT_ENV = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+
+
+          def git(*a, check=True):
+              r = subprocess.run(["git", *a], capture_output=True, text=True, errors="replace", env=GIT_ENV)
+              if check and r.returncode:
+                  raise RuntimeError(f"git {' '.join(a)}: {r.stderr.strip()[-300:]}")
+              return r.stdout if r.returncode == 0 else ""
+
+
+          git("clone", "-q", "--bare", "--filter=blob:none", f"{CLO}/{E['MANIFEST']}", "mf")
+          date = {}
+          for l in git("-C", "mf", "for-each-ref", "--format=%(creatordate:short) %(refname:strip=2)", "refs/tags").splitlines():
+              d, t = l.split(" ", 1)
+              date[t] = d
+          for t in (FROM, TO):
+              if t not in date:
+                  raise SystemExit(f"tag not in the manifest repo: {t}")
+
+
+          def revisions(tag):
+              xml = git("-C", "mf", "show", f"{tag}:{tag}.xml", check=False)
+              if not xml:
+                  return None
+              found = {p.get("name"): p.get("revision") for p in ET.fromstring(xml).iter("project")}
+              return {n: found.get(path) for n, path in REPOS}
+
+
+          base, goal = revisions(FROM), revisions(TO)
+          if not base or not goal:
+              raise SystemExit("could not read the FROM or TO manifest")
+
+          lo, hi = sorted((date[FROM], date[TO]))
+          window = sorted((d, t) for t, d in date.items() if CHIP.search(t) and lo <= d <= hi)
+
+          out = ["# Tags between two releases", "", f"FROM `{FROM}` ({date[FROM]})", f"TO `{TO}` ({date[TO]})", ""]
+          out += [f"## 1. Every chip tag released in this window: {len(window)}", "",
+                  "Date order only. A tag from another line is not automatically part of TO.", "",
+                  "| date | line | tag | components that differ from FROM |", "|---|---|---|---|"]
+          for d, t in window:
+              rev = revisions(t)
+              if rev is None:
+                  changed = "no XML file in this tag"
+              else:
+                  changed = ", ".join(n for n, _ in REPOS if rev[n] != base[n]) or "none"
+              out.append(f"| {d} | {t.split('-')[0]} | `{t}` | {changed} |")
+
+          out += ["", "## 2. What moving FROM to TO gains and loses", "",
+                  "Lost = commits reachable from FROM but not from TO. A matching subject in TO usually means the same fix was picked again; check the ones marked MISSING first.", "",
+                  "| repo | FROM | TO | new in TO | lost | lost and MISSING by subject |", "|---|---|---|---|---|---|"]
+          details = []
+          for n, path in REPOS:
+              a, b = base[n], goal[n]
+              if not a or not b:
+                  out.append(f"| {n} | {a or '-'} | {b or '-'} | not in manifest | | |")
+                  continue
+              if a == b:
+                  out.append(f"| {n} | `{a[:12]}` | `{b[:12]}` | 0 | 0 | 0 |")
+                  continue
+              try:
+                  repo = f"r-{n}"
+                  git("init", "-q", "--bare", repo)
+                  git("-C", repo, "remote", "add", "origin", f"{CLO}/{path}")
+                  git("-C", repo, "fetch", "-q", "--no-tags", "--filter=tree:0", "origin",
+                      f"refs/tags/{FROM}:refs/heads/from", f"refs/tags/{TO}:refs/heads/to")
+                  new = int(git("-C", repo, "rev-list", "--count", f"{a}..{b}"))
+                  lost = git("-C", repo, "log", "--no-merges", "--format=%h%x09%cs%x09%s", f"{b}..{a}").splitlines()
+                  have = set(git("-C", repo, "log", "--no-merges", "--format=%s", f"{a}..{b}").splitlines())
+                  total = int(git("-C", repo, "rev-list", "--count", f"{b}..{a}"))
+              except Exception as ex:
+                  out.append(f"| {n} | `{a[:12]}` | `{b[:12]}` | FAILED: {str(ex)[:120]} | | |")
+                  continue
+              missing = [x for x in lost if x.split("\t", 2)[2] not in have]
+              out.append(f"| {n} | `{a[:12]}` | `{b[:12]}` | {new} | {total} | {len(missing)} |")
+              if missing:
+                  details += ["", f"### {n}: lost and MISSING by subject ({len(missing)})", ""]
+                  details += [f"- `{h}` {d} {s}" for h, d, s in (x.split("\t", 2) for x in missing[:150])]
+                  if len(missing) > 150:
+                      details.append(f"- ... {len(missing) - 150} more in the artifact")
+                  os.makedirs("between-out", exist_ok=True)
+                  open(f"between-out/{n}-missing.tsv", "w").write("\n".join(missing) + "\n")
+
+          report = "\n".join(out + details) + "\n"
+          os.makedirs("between-out", exist_ok=True)
+          open("between-out/between.md", "w").write(report)
+          print(report)
+          with open(E.get("GITHUB_STEP_SUMMARY", os.devnull), "a") as f:
+              f.write(report[:900000])
+          PY
+
+      - name: Upload full results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qcom-tags-between
+          path: between-out/
           if-no-files-found: ignore
